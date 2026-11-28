@@ -8,7 +8,7 @@ import streamlit as st
 from groq import Groq
 
 # Cek nama model terbaru di https://console.groq.com/docs/models
-MODEL = "llama-3.3-70b-versatile"
+MODEL = "openai/gpt-oss-120b"
 
 st.set_page_config(page_title="Catatan Keuangan UMKM", page_icon="🧾", layout="wide")
 
