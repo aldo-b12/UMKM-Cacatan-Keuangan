@@ -1,7 +1,11 @@
+import hashlib
+import hmac
 import json
 import os
 import re
+import threading
 import time
+from collections import Counter, deque
 from datetime import date, datetime, timedelta
 from io import BytesIO
 
@@ -27,6 +31,7 @@ KATEGORI = {
         "Pembelian peralatan",
         "Pembayaran utang",
         "Prive",
+        "Retur penjualan",
     ],
 }
 KATEGORI_DEFAULT = {"Pemasukan": "Penjualan", "Pengeluaran": "Beban operasional"}
@@ -40,6 +45,12 @@ DRAF_KOLOM = KOLOM + ["Sumber"]
 KOLOM_ANGKA = ["Jumlah", "Harga Satuan", "Total"]
 KOLOM_WAJIB_IMPOR = ["Tanggal", "Jenis", "Keterangan", "Jumlah", "Harga Satuan"]
 MAKS_MEMORI = 30
+KUNCI_SALDO = ["kas", "piutang", "persediaan", "peralatan", "utang"]
+BATAS_AI_KODE = 40        # permintaan AI per kode usaha per jam
+BATAS_AI_GLOBAL = 300     # permintaan AI semua pengguna per jam
+PESAN_BATAS_AI = "Batas pemakaian AI per jam sudah tercapai. Coba lagi beberapa saat lagi."
+MAKS_SALAH_PIN = 5
+JEDA_PIN = 300            # detik terkunci setelah salah PIN berulang
 
 EKSTENSI = ["pdf", "docx", "xlsx", "csv", "txt"]
 BATAS_UKURAN = 10 * 1024 * 1024
@@ -51,10 +62,11 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_umkm")
 
 SHEET_CATATAN = "Catatan"
 SHEET_MEMORI = "Memori"
+SHEET_PENGATURAN = "Pengaturan"
 HEADER_CATATAN = ["Kode Usaha"] + KOLOM
 HEADER_MEMORI = ["Kode Usaha", "Data"]
 
-MENU = ["🏠 Dashboard", "✍️ Catat", "📤 Unggah Dokumen", "📑 Laporan Keuangan", "🧠 Memori AI"]
+MENU = ["🏠 Dashboard", "✍️ Catat", "📤 Unggah Dokumen", "📑 Laporan Keuangan", "🧠 Memori AI", "⚙️ Pengaturan"]
 
 st.set_page_config(page_title="Catatan Keuangan UMKM", page_icon="🧾", layout="wide")
 
@@ -160,6 +172,7 @@ Aturan kategori:
 - Beli alat tahan lama seperti kompor, mesin, etalase, atau motor usaha berarti Pembelian peralatan.
 - Bayar cicilan atau melunasi utang usaha berarti Pembayaran utang.
 - Pemilik mengambil uang untuk keperluan pribadi berarti Prive.
+- Pelanggan mengembalikan barang dagangan (uang dikembalikan atau piutang dikurangi) berarti Retur penjualan, jenis Pengeluaran.
 
 Aturan lain:
 - "ribu", "rb", "k" berarti 1000. "juta" atau "jt" berarti 1000000. Ubah ke angka penuh.
@@ -598,7 +611,7 @@ def tabel_dari_sheets(sheets):
 
 # (awalan teks jenis dalam dokumen) -> (jenis, kategori) di aplikasi. Urutan penting.
 ATURAN_JENIS = [
-    ("retur penjualan", "Pengeluaran", "Beban operasional"),
+    ("retur penjualan", "Pengeluaran", "Retur penjualan"),
     ("penerimaan piutang", "Pemasukan", "Pelunasan piutang"),
     ("pelunasan piutang", "Pemasukan", "Pelunasan piutang"),
     ("penjualan", "Pemasukan", "Penjualan"),
@@ -690,8 +703,6 @@ def baca_tabel_transaksi(daftar_tabel, tanggal_default):
             if kls is None or nominal <= 0:
                 sisa.append(teks_baris)
                 continue
-            if jenis_teks.lower().startswith("retur"):
-                uraian = f"Retur penjualan: {uraian}"
             item = {
                 "jenis": kls[0], "kategori": kls[1], "keterangan": uraian,
                 "jumlah": 1, "satuan": "", "nominal": nominal, "nominal_adalah": "total",
@@ -729,7 +740,7 @@ def potong_teks(teks, ukuran, maks_baris=MAKS_BARIS_POTONGAN):
     return potongan
 
 
-def proses_dokumen(client, nama, data, tanggal_default, memori, progres=None):
+def proses_dokumen(client, nama, data, tanggal_default, memori, progres=None, izin=None):
     """Baca dokumen lalu ubah menjadi daftar transaksi. Hasil tetap perlu diperiksa pengguna."""
     if len(data) > BATAS_UKURAN:
         raise ValueError("Ukuran file melebihi 10 MB.")
@@ -772,8 +783,12 @@ def proses_dokumen(client, nama, data, tanggal_default, memori, progres=None):
     teks = teks[:BATAS_KARAKTER]
     potongan = potong_teks(teks, UKURAN_POTONGAN)
 
-    baris, pertanyaan, gagal = list(langsung), [], 0
+    baris, pertanyaan, gagal, batas = list(langsung), [], 0, False
     for i, p in enumerate(potongan):
+        if izin is not None and not izin():
+            batas = True
+            gagal += len(potongan) - i
+            break
         if progres:
             progres(i, len(potongan))
         try:
@@ -787,11 +802,128 @@ def proses_dokumen(client, nama, data, tanggal_default, memori, progres=None):
         q = str(hasil.get("pertanyaan") or "").strip()
         if q and q not in pertanyaan:
             pertanyaan.append(q)
+    if batas and not baris:
+        raise ValueError(PESAN_BATAS_AI)
     if gagal == len(potongan) and not langsung:
         raise ValueError("AI gagal membaca dokumen ini. Coba lagi beberapa saat atau kecilkan ukuran file.")
     return {"baris": baris, "pertanyaan": pertanyaan[:5], "mode": mode, "pratinjau": teks[:3000],
-            "terpotong": terpotong, "gagal": gagal, "dilewati": dilewati,
+            "terpotong": terpotong, "gagal": gagal, "dilewati": dilewati, "batas": batas,
             "perkiraan": hitung_baris_bertanggal(teks) if mode == "ai" else 0}
+
+
+# ---------- Pembersihan data, saldo awal, PIN, batas pemakaian AI ----------
+def bersihkan_catatan(daftar, ketat=False):
+    """Rapikan daftar catatan dari file atau cadangan. Mode ketat membuang baris yang tidak valid."""
+    hasil = []
+    if not isinstance(daftar, list):
+        return hasil
+    for r in daftar:
+        if not isinstance(r, dict):
+            continue
+        item = {k: r.get(k, "") for k in KOLOM}
+        for k in KOLOM_ANGKA:
+            item[k] = float(ke_angka(item[k]))
+        for k in ("Tanggal", "Jenis", "Kategori", "Keterangan", "Satuan", "Metode"):
+            item[k] = "" if item[k] is None else str(item[k])
+        if ketat:
+            tgl = parse_tanggal(item["Tanggal"])
+            if tgl is None or item["Jenis"] not in JENIS or item["Kategori"] not in KATEGORI[item["Jenis"]]:
+                continue
+            item["Tanggal"] = tgl
+            if item["Metode"] not in METODE:
+                item["Metode"] = "Belum disebut"
+        hasil.append(item)
+    return hasil
+
+
+def kunci_catatan(c):
+    return (
+        parse_tanggal(c["Tanggal"]) or str(c["Tanggal"]), str(c["Jenis"]), str(c["Kategori"]),
+        str(c["Keterangan"]).strip().lower(), round(float(c["Total"])),
+    )
+
+
+def bersihkan_saldo_awal(d):
+    """Saldo awal: tanggal dan lima pos (kas, piutang, persediaan, peralatan, utang). None bila tidak valid."""
+    if not isinstance(d, dict):
+        return None
+    tgl = parse_tanggal(d.get("tanggal"))
+    if tgl is None:
+        return None
+    hasil = {"tanggal": tgl}
+    for k in KUNCI_SALDO:
+        hasil[k] = max(0.0, float(ke_angka(d.get(k, 0))))
+    return hasil
+
+
+def hash_pin(pin, salt_hex=None):
+    salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
+    h = hashlib.pbkdf2_hmac("sha256", str(pin).encode("utf-8"), salt, 200_000)
+    return {"salt": salt.hex(), "hash": h.hex()}
+
+
+def cek_pin(pin, data):
+    try:
+        return hmac.compare_digest(hash_pin(pin, data["salt"])["hash"], data["hash"])
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def bersihkan_pin(d):
+    if isinstance(d, dict) and isinstance(d.get("salt"), str) and isinstance(d.get("hash"), str):
+        return {"salt": d["salt"], "hash": d["hash"]}
+    return None
+
+
+@st.cache_resource
+def _status_keamanan():
+    """Dipakai bersama semua sesi: hitungan pemakaian AI dan percobaan PIN yang salah."""
+    return {"kunci": threading.Lock(), "ai_global": deque(), "ai_kode": {}, "pin": {}}
+
+
+def pakai_jatah(kode):
+    """Catat satu permintaan AI. False bila batas per jam (per kode atau global) sudah tercapai."""
+    s_ = _status_keamanan()
+    sekarang = time.time()
+    with s_["kunci"]:
+        g = s_["ai_global"]
+        k = s_["ai_kode"].setdefault(kode, deque())
+        for q in (g, k):
+            while q and q[0] < sekarang - 3600:
+                q.popleft()
+        if len(k) >= BATAS_AI_KODE or len(g) >= BATAS_AI_GLOBAL:
+            return False
+        k.append(sekarang)
+        g.append(sekarang)
+        if len(s_["ai_kode"]) > 500:
+            for kk in [x for x, q in s_["ai_kode"].items() if not q]:
+                del s_["ai_kode"][kk]
+        return True
+
+
+def sisa_kunci_pin(kode):
+    """Detik tersisa sebelum boleh mencoba PIN lagi (0 bila tidak terkunci)."""
+    s_ = _status_keamanan()
+    with s_["kunci"]:
+        info = s_["pin"].get(kode)
+        return max(0, int(info["sampai"] - time.time())) if info else 0
+
+
+def catat_pin_gagal(kode):
+    s_ = _status_keamanan()
+    with s_["kunci"]:
+        info = s_["pin"].setdefault(kode, {"gagal": 0, "sampai": 0.0})
+        if info["sampai"] and info["sampai"] < time.time():
+            info["gagal"], info["sampai"] = 0, 0.0
+        info["gagal"] += 1
+        if info["gagal"] >= MAKS_SALAH_PIN:
+            info["sampai"], info["gagal"] = time.time() + JEDA_PIN, 0
+
+
+def reset_pin_gagal(kode):
+    s_ = _status_keamanan()
+    with s_["kunci"]:
+        s_["pin"].pop(kode, None)
 
 
 # ---------- Google Sheets ----------
@@ -824,11 +956,15 @@ def hubungkan_sheet():
             )
         return ws
 
-    return ambil(SHEET_CATATAN, HEADER_CATATAN), ambil(SHEET_MEMORI, HEADER_MEMORI)
+    return (
+        ambil(SHEET_CATATAN, HEADER_CATATAN),
+        ambil(SHEET_MEMORI, HEADER_MEMORI),
+        ambil(SHEET_PENGATURAN, HEADER_MEMORI),
+    )
 
 
 def dapatkan_ws():
-    if "ws" not in st.session_state or st.session_state.ws is None:
+    if "ws" not in st.session_state or st.session_state.ws is None or len(st.session_state.ws) != 3:
         st.session_state.ws = hubungkan_sheet()
     return st.session_state.ws
 
@@ -863,7 +999,8 @@ def simpan_catatan_sheet(ws, kode, final):
         for k in KOLOM:
             isi.append(float(r[k]) if k in KOLOM_ANGKA else str(r[k]))
         baris.append([kode] + isi)
-    ws.append_rows(baris, value_input_option="RAW")
+    if baris:
+        ws.append_rows(baris, value_input_option="RAW")
 
 
 def baca_memori_sheet(ws, kode):
@@ -879,6 +1016,49 @@ def baca_memori_sheet(ws, kode):
     return bersihkan_memori(data[-MAKS_MEMORI:])
 
 
+def baca_pengaturan_sheet(ws, kode):
+    """Saldo awal dan PIN: baris terbaru untuk tiap jenis yang dipakai."""
+    hasil = {}
+    for r in ws.get_all_records(value_render_option="UNFORMATTED_VALUE"):
+        if str(r.get("Kode Usaha", "")) != kode:
+            continue
+        try:
+            e = json.loads(str(r.get("Data", "")))
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("jenis") in ("saldo_awal", "pin"):
+            hasil[e["jenis"]] = e.get("isi")
+    return hasil
+
+
+def simpan_pengaturan_sheet(ws, kode, jenis, isi):
+    ws.append_row([kode, json.dumps({"jenis": jenis, "isi": isi}, ensure_ascii=False)], value_input_option="RAW")
+
+
+def hapus_catatan_sheet(ws, kode, indeks, jumlah_sesi):
+    """Hapus baris milik kode ini. Urutan baris di sheet harus sama dengan yang tampil di aplikasi."""
+    nilai = ws.get_all_values()
+    posisi = [n for n, r in enumerate(nilai, start=1) if n > 1 and r and str(r[0]) == kode]
+    if len(posisi) != jumlah_sesi:
+        raise ValueError(
+            "Isi Google Sheet berbeda dengan yang tampil. Klik Muat ulang di panel kiri, lalu coba lagi."
+        )
+    target = sorted((posisi[i] for i in set(indeks)), reverse=True)
+    rentang, mulai, akhir = [], None, None
+    for n in target:  # kelompokkan baris berurutan supaya permintaan ke Google lebih sedikit
+        if mulai is None:
+            mulai = akhir = n
+        elif n == mulai - 1:
+            mulai = n
+        else:
+            rentang.append((mulai, akhir))
+            mulai = akhir = n
+    if mulai is not None:
+        rentang.append((mulai, akhir))
+    for a, b in rentang:
+        ws.delete_rows(a, b)
+
+
 def simpan_memori_sheet(ws, kode, entri):
     ws.append_rows([[kode, json.dumps(e, ensure_ascii=False)] for e in entri], value_input_option="RAW")
 
@@ -889,35 +1069,33 @@ def jalur_lokal(kode):
 
 
 def muat_lokal(kode):
-    """Baca catatan dan memori dari file. Kembalikan (catatan, memori)."""
+    """Baca catatan, memori, saldo awal, dan PIN dari file."""
+    hasil = {"catatan": [], "memori": [], "saldo_awal": None, "pin": None}
     try:
         with open(jalur_lokal(kode), encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
-        return [], []
+        return hasil
     if not isinstance(data, dict):
-        return [], []
-    catatan = []
-    for r in data.get("catatan", []):
-        if not isinstance(r, dict):
-            continue
-        item = {k: r.get(k, "") for k in KOLOM}
-        for k in KOLOM_ANGKA:
-            item[k] = float(ke_angka(item[k]))
-        for k in ("Tanggal", "Jenis", "Kategori", "Keterangan", "Satuan", "Metode"):
-            item[k] = "" if item[k] is None else str(item[k])
-        catatan.append(item)
-    return catatan, bersihkan_memori(data.get("memori", []))
+        return hasil
+    hasil["catatan"] = bersihkan_catatan(data.get("catatan", []))
+    hasil["memori"] = bersihkan_memori(data.get("memori", []))
+    hasil["saldo_awal"] = bersihkan_saldo_awal(data.get("saldo_awal"))
+    hasil["pin"] = bersihkan_pin(data.get("pin"))
+    return hasil
 
 
 def simpan_lokal(kode):
-    """Tulis seluruh catatan dan memori sesi ke file. Kembalikan pesan error atau None."""
+    """Tulis catatan, memori, saldo awal, dan PIN sesi ke file. Kembalikan pesan error atau None."""
     jalur = jalur_lokal(kode)
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(jalur + ".tmp", "w", encoding="utf-8") as f:
             json.dump(
-                {"catatan": st.session_state.catatan, "memori": st.session_state.memori},
+                {
+                    "catatan": st.session_state.catatan, "memori": st.session_state.memori,
+                    "saldo_awal": st.session_state.saldo_awal, "pin": st.session_state.pin_data,
+                },
                 f, ensure_ascii=False,
             )
         os.replace(jalur + ".tmp", jalur)  # tulis atomik, file tidak rusak bila terputus
@@ -1005,8 +1183,25 @@ def siapkan(df):
     return d
 
 
-def hitung_angka(d):
-    """Semua perhitungan akuntansi dikerjakan Python."""
+def saldo_awal_untuk(saldo, periode):
+    """Saldo awal hanya dipakai bila tanggalnya belum melewati akhir periode yang dilihat."""
+    if not saldo:
+        return None
+    if periode == "Semua periode":
+        return saldo
+    try:
+        tgl = datetime.strptime(saldo["tanggal"], "%d/%m/%Y")
+        return saldo if tgl <= pd.Period(periode).end_time else None
+    except (KeyError, ValueError):
+        return saldo
+
+
+def hitung_angka(d, awal=None):
+    """Semua perhitungan akuntansi dikerjakan Python. `awal` = saldo awal (hanya untuk posisi keuangan)."""
+    awal = awal or {}
+    kas0, piutang0, persediaan0 = (float(awal.get(k, 0)) for k in ("kas", "piutang", "persediaan"))
+    alat0, utang0 = float(awal.get("peralatan", 0)), float(awal.get("utang", 0))
+    modal_awal = kas0 + piutang0 + persediaan0 + alat0 - utang0
 
     def j(kategori, utang=None):
         x = d[d["Kategori"] == kategori]
@@ -1016,30 +1211,34 @@ def hitung_angka(d):
             x = x[x["Metode"] != "Utang"]
         return float(x["Total"].sum())
 
-    pend = j("Penjualan")
+    penjualan = j("Penjualan")
+    retur = j("Retur penjualan")
+    pend = penjualan - retur
     pemb = j("Pembelian bahan/barang dagang")
     ops = j("Beban operasional")
-    alat = j("Pembelian peralatan")
-    modal = j("Setoran modal")
+    alat = alat0 + j("Pembelian peralatan")
+    modal = modal_awal + j("Setoran modal")
     prive = j("Prive")
     laba = pend - pemb - ops
 
-    kas = (
-        j("Penjualan", False) + j("Pelunasan piutang") + modal + j("Pinjaman diterima")
+    kas = kas0 + (
+        j("Penjualan", False) + j("Pelunasan piutang") + j("Setoran modal") + j("Pinjaman diterima")
         - (j("Pembelian bahan/barang dagang", False) + j("Beban operasional", False)
-           + j("Pembelian peralatan", False) + j("Pembayaran utang") + prive)
+           + j("Pembelian peralatan", False) + j("Pembayaran utang") + prive
+           + j("Retur penjualan", False))
     )
-    piutang = j("Penjualan", True) - j("Pelunasan piutang")
-    utang = (
+    piutang = piutang0 + j("Penjualan", True) - j("Pelunasan piutang") - j("Retur penjualan", True)
+    utang = utang0 + (
         j("Pembelian bahan/barang dagang", True) + j("Beban operasional", True)
         + j("Pembelian peralatan", True) + j("Pinjaman diterima") - j("Pembayaran utang")
     )
     ekuitas = modal - prive + laba
-    aset = kas + piutang + alat
+    aset = kas + piutang + alat + persediaan0
     return {
-        "pendapatan": pend, "pembelian": pemb, "operasional": ops, "laba": laba,
-        "kas": kas, "piutang": piutang, "peralatan": alat, "aset": aset,
-        "utang": utang, "modal": modal, "prive": prive, "ekuitas": ekuitas,
+        "penjualan": penjualan, "retur": retur, "pendapatan": pend, "pembelian": pemb,
+        "operasional": ops, "laba": laba, "kas": kas, "piutang": piutang, "persediaan": persediaan0,
+        "peralatan": alat, "aset": aset, "utang": utang, "modal": modal, "modal_awal": modal_awal,
+        "prive": prive, "ekuitas": ekuitas,
         "seimbang": abs(aset - (utang + ekuitas)) < 1,
     }
 
@@ -1051,7 +1250,9 @@ def tabel_laba_rugi(d):
         .groupby("Keterangan")["Total"].sum().sort_values(ascending=False)
     )
     baris = [
-        ("Pendapatan penjualan", a["pendapatan"]),
+        ("Penjualan kotor", a["penjualan"]),
+        ("Retur penjualan", -a["retur"]),
+        ("Penjualan bersih", a["pendapatan"]),
         ("Pembelian bahan/barang dagang", -a["pembelian"]),
         ("Laba kotor (disederhanakan)", a["pendapatan"] - a["pembelian"]),
     ]
@@ -1062,12 +1263,16 @@ def tabel_laba_rugi(d):
     return pd.DataFrame(baris, columns=["Keterangan", "Jumlah (Rp)"])
 
 
-def tabel_posisi(d):
-    a = hitung_angka(d)
+def tabel_posisi(d, awal=None):
+    a = hitung_angka(d, awal)
     baris = [
         ("ASET", None),
         ("Kas dan setara kas", a["kas"]),
         ("Piutang usaha", a["piutang"]),
+    ]
+    if a["persediaan"]:
+        baris.append(("Persediaan (saldo awal, tidak dihitung ulang)", a["persediaan"]))
+    baris += [
         ("Peralatan (harga perolehan)", a["peralatan"]),
         ("Total aset", a["aset"]),
         ("KEWAJIBAN", None),
@@ -1139,10 +1344,10 @@ def buat_excel(df):
     return buf.getvalue()
 
 
-def buat_excel_lengkap(df, d_per, d_kum, periode):
+def buat_excel_lengkap(df, d_per, d_kum, periode, awal=None):
     """Laporan Excel: ringkasan dengan grafik, transaksi terstruktur, laba rugi, posisi keuangan."""
     a = hitung_angka(d_per)
-    ak = hitung_angka(d_kum)
+    ak = hitung_angka(d_kum, awal)
     wb = Workbook()
 
     ws = wb.active
@@ -1154,21 +1359,23 @@ def buat_excel_lengkap(df, d_per, d_kum, periode):
     ws["A3"].font = Font(italic=True, color="666666")
 
     ringkas = pd.DataFrame([
-        ("Pendapatan penjualan", a["pendapatan"]),
+        ("Penjualan bersih (setelah retur)", a["pendapatan"]),
         ("Pembelian bahan/barang", a["pembelian"]),
         ("Beban operasional", a["operasional"]),
         ("Laba (rugi) bersih", a["laba"]),
     ], columns=["Ringkasan laba rugi", "Jumlah (Rp)"])
     _tulis_tabel(ws, ringkas, 5, fmt={"Jumlah (Rp)": "#,##0"})
 
-    posisi = pd.DataFrame([
-        ("Kas", ak["kas"]), ("Piutang", ak["piutang"]), ("Peralatan", ak["peralatan"]),
-        ("Utang", ak["utang"]), ("Ekuitas", ak["ekuitas"]),
-    ], columns=["Posisi keuangan (akumulasi)", "Jumlah (Rp)"])
+    posisi_baris = [("Kas", ak["kas"]), ("Piutang", ak["piutang"])]
+    if ak["persediaan"]:
+        posisi_baris.append(("Persediaan (saldo awal)", ak["persediaan"]))
+    posisi_baris += [("Peralatan", ak["peralatan"]), ("Utang", ak["utang"]), ("Ekuitas", ak["ekuitas"])]
+    posisi = pd.DataFrame(posisi_baris, columns=["Posisi keuangan (akumulasi)", "Jumlah (Rp)"])
     _tulis_tabel(ws, posisi, 12, fmt={"Jumlah (Rp)": "#,##0"})
 
     peng = (
-        d_per[d_per["Jenis"] == "Pengeluaran"].groupby("Kategori", as_index=False)["Total"].sum()
+        d_per[(d_per["Jenis"] == "Pengeluaran") & (d_per["Kategori"] != "Retur penjualan")]
+        .groupby("Kategori", as_index=False)["Total"].sum()
         .rename(columns={"Kategori": "Pengeluaran per kategori", "Total": "Jumlah (Rp)"})
     )
     _tulis_tabel(ws, peng, 20, fmt={"Jumlah (Rp)": "#,##0"})
@@ -1200,11 +1407,11 @@ def buat_excel_lengkap(df, d_per, d_kum, periode):
     wl = wb.create_sheet("Laba Rugi")
     lr = tabel_laba_rugi(d_per)
     _tulis_tabel(wl, lr, 1, fmt={"Jumlah (Rp)": "#,##0"},
-                 tebal=lambda r: r["Keterangan"] in ("Laba kotor (disederhanakan)", "Total beban operasional", "LABA (RUGI) BERSIH"))
+                 tebal=lambda r: r["Keterangan"] in ("Penjualan bersih", "Laba kotor (disederhanakan)", "Total beban operasional", "LABA (RUGI) BERSIH"))
     _lebar_kolom(wl)
 
     wp = wb.create_sheet("Posisi Keuangan")
-    pk = tabel_posisi(d_kum)
+    pk = tabel_posisi(d_kum, awal)
     _tulis_tabel(wp, pk, 1, fmt={"Jumlah (Rp)": "#,##0"},
                  tebal=lambda r: pd.isna(r["Jumlah (Rp)"]) or str(r["Pos"]).startswith("Total"))
     _lebar_kolom(wp)
@@ -1256,6 +1463,7 @@ for kunci, awal in {
     "catatan": [], "draft": None, "pertanyaan": [], "sumber_teks": {}, "sumber_berikut": 1,
     "draft_ver": 0, "memori": [], "pesan": "", "ws": None, "kode_dimuat": None, "sheet_error": "",
     "menu": MENU[0], "hasil_unggah": None, "lokal_error": "", "teks_tersimpan": "", "draf_json": None,
+    "saldo_awal": None, "pin_data": None, "kode_terbuka": None, "hapus_menunggu": None, "buku_ver": 0,
 }.items():
     if kunci not in st.session_state:
         st.session_state[kunci] = awal
@@ -1285,17 +1493,26 @@ with st.sidebar:
         )
 
 if st.session_state.kode_dimuat != kode:
+    st.session_state.saldo_awal = None
+    st.session_state.pin_data = None
+    st.session_state.hapus_menunggu = None
     if sheets_aktif:
         try:
-            ws_c, ws_m = dapatkan_ws()
+            ws_c, ws_m, ws_p = dapatkan_ws()
             st.session_state.catatan = baca_catatan_sheet(ws_c, kode)
             st.session_state.memori = baca_memori_sheet(ws_m, kode)
+            peng = baca_pengaturan_sheet(ws_p, kode)
+            st.session_state.saldo_awal = bersihkan_saldo_awal(peng.get("saldo_awal"))
+            st.session_state.pin_data = bersihkan_pin(peng.get("pin"))
             st.session_state.sheet_error = ""
         except Exception as e:
             st.session_state.ws = None
             st.session_state.sheet_error = str(e)
+            st.session_state.catatan, st.session_state.memori = [], []  # jangan tampilkan data usaha lain
     else:
-        st.session_state.catatan, st.session_state.memori = muat_lokal(kode)
+        lokal = muat_lokal(kode)
+        st.session_state.catatan, st.session_state.memori = lokal["catatan"], lokal["memori"]
+        st.session_state.saldo_awal, st.session_state.pin_data = lokal["saldo_awal"], lokal["pin"]
     st.session_state.kode_dimuat = kode
     st.session_state.draft = None
     st.session_state.pertanyaan = []
@@ -1312,6 +1529,33 @@ if st.session_state.kode_dimuat != kode:
         if pulih["draft"] is not None:
             st.session_state.pesan = "Draf transaksi yang belum disimpan dipulihkan. Periksa lalu klik Simpan."
     st.session_state.draft_ver += 1
+
+if st.session_state.sheet_error:
+    st.error(
+        f"Gagal terhubung ke Google Sheets: {st.session_state.sheet_error}. "
+        "Cek pengaturan Secrets dan pembagian akses sheet, lalu klik Muat ulang di panel kiri."
+    )
+    st.stop()
+
+# Gerbang PIN: data usaha yang diberi PIN tidak ditampilkan sebelum PIN benar
+if st.session_state.pin_data and st.session_state.kode_terbuka != kode:
+    st.subheader("🔒 Data usaha ini dilindungi PIN")
+    tunggu = sisa_kunci_pin(kode)
+    if tunggu > 0:
+        st.error(f"Terlalu banyak PIN yang salah. Coba lagi dalam {-(-tunggu // 60)} menit.")
+        st.stop()
+    with st.form("form_pin"):
+        pin_masuk = st.text_input("Masukkan PIN", type="password", max_chars=30)
+        buka = st.form_submit_button("Buka")
+    if buka:
+        if cek_pin(pin_masuk, st.session_state.pin_data):
+            reset_pin_gagal(kode)
+            st.session_state.kode_terbuka = kode
+            st.rerun()
+        else:
+            catat_pin_gagal(kode)
+            st.error("PIN salah.")
+    st.stop()
 
 df = pd.DataFrame(st.session_state.catatan, columns=KOLOM) if st.session_state.catatan else None
 dfx = siapkan(df) if df is not None else None
@@ -1335,6 +1579,7 @@ if dfx is not None:
         d_kum = dfx[dfx["Tanggal_dt"] <= pd.Period(periode).end_time]
 else:
     d_per = d_kum = None
+awal_aktif = saldo_awal_untuk(st.session_state.saldo_awal, periode)
 
 
 # ---------- Komponen bersama ----------
@@ -1377,6 +1622,66 @@ def simpan_final(final, entri):
     if not sheets_aktif:
         st.session_state.lokal_error = simpan_lokal(kode) or ""
     return None
+
+
+def simpan_pengaturan(jenis, isi):
+    """Simpan saldo awal atau PIN (isi=None untuk menghapus). Kembalikan pesan error atau None."""
+    try:
+        if sheets_aktif:
+            _, _, ws_p = dapatkan_ws()
+            simpan_pengaturan_sheet(ws_p, kode, jenis, isi)
+    except Exception as e:
+        st.session_state.ws = None
+        return str(e)
+    st.session_state["saldo_awal" if jenis == "saldo_awal" else "pin_data"] = isi
+    if not sheets_aktif:
+        st.session_state.lokal_error = simpan_lokal(kode) or ""
+    return None
+
+
+def hapus_catatan(indeks):
+    """Hapus catatan berdasarkan nomor urut. Kembalikan pesan error atau None."""
+    n = len(st.session_state.catatan)
+    indeks = sorted({i for i in indeks if 0 <= i < n})
+    if not indeks:
+        return None
+    if sheets_aktif:
+        try:
+            ws_c, _, _ = dapatkan_ws()
+            hapus_catatan_sheet(ws_c, kode, indeks, n)
+        except Exception as e:
+            st.session_state.ws = None
+            return str(e)
+    buang = set(indeks)
+    st.session_state.catatan = [c for i, c in enumerate(st.session_state.catatan) if i not in buang]
+    if not sheets_aktif:
+        st.session_state.lokal_error = simpan_lokal(kode) or ""
+    return None
+
+
+def pulihkan_cadangan(data):
+    """Gabungkan file cadangan ke data sekarang tanpa menggandakan. Kembalikan (baru, dilewati, galat)."""
+    if not isinstance(data, dict):
+        raise ValueError("Format cadangan tidak dikenali.")
+    baris = bersihkan_catatan(data.get("catatan", []), ketat=True)
+    ada = Counter(kunci_catatan(c) for c in st.session_state.catatan)
+    baru = []
+    for c in baris:
+        k = kunci_catatan(c)
+        if ada[k] > 0:
+            ada[k] -= 1
+        else:
+            baru.append(c)
+    memori_ada = {json.dumps(m, sort_keys=True) for m in st.session_state.memori}
+    memori_baru = [m for m in bersihkan_memori(data.get("memori", [])) if json.dumps(m, sort_keys=True) not in memori_ada]
+    galat = None
+    if baru or memori_baru:
+        galat = simpan_final(pd.DataFrame(baru, columns=KOLOM), memori_baru)
+    if not galat and not st.session_state.saldo_awal:
+        saldo = bersihkan_saldo_awal(data.get("saldo_awal"))
+        if saldo:
+            galat = simpan_pengaturan("saldo_awal", saldo)
+    return len(baru), len(baris) - len(baru), galat
 
 
 def simpan_otomatis(baris_df, tgl_str):
@@ -1489,7 +1794,10 @@ def halaman_dashboard():
         st.info("Tidak ada transaksi pada periode ini.")
     else:
         st.caption(f"Ringkasan periode: {periode}. Ubah periode lewat panel kiri.")
-        kartu_kpi(hitung_angka(d_per), hitung_angka(d_kum))
+        kartu_kpi(hitung_angka(d_per), hitung_angka(d_kum, awal_aktif))
+
+    if df is not None and not st.session_state.saldo_awal:
+        st.caption("Tip: isi **Saldo awal** di menu Pengaturan supaya posisi keuangan sesuai kondisi usahamu.")
 
     st.markdown("#### Fitur yang tersedia")
     kartu = [
@@ -1497,8 +1805,9 @@ def halaman_dashboard():
         ("📤 Unggah Dokumen", "Baca file Word, PDF, atau Excel dan catat transaksinya otomatis.", MENU[2]),
         ("📑 Laporan Keuangan", "Grafik, laporan laba rugi, posisi keuangan, dan unduhan Excel.", MENU[3]),
         ("🧠 Memori AI", "Lihat contoh koreksi yang dipelajari AI dari kebiasaanmu.", MENU[4]),
+        ("⚙️ Pengaturan", "Saldo awal, cadangan data, dan PIN pengaman.", MENU[5]),
     ]
-    for kol, (judul, ket, tujuan) in zip(st.columns(4), kartu):
+    for kol, (judul, ket, tujuan) in zip(st.columns(5), kartu):
         with kol.container(border=True):
             st.markdown(f"**{judul}**")
             st.caption(ket)
@@ -1526,6 +1835,75 @@ def halaman_dashboard():
         )
 
 
+def bagian_buku_catatan():
+    """Buku catatan dengan pencarian, filter, dan hapus baris."""
+    st.subheader("Buku catatan")
+    if df is None:
+        st.write("Belum ada catatan tersimpan.")
+        return
+    f1, f2, f3 = st.columns([2, 1, 2])
+    cari = f1.text_input("Cari keterangan", key="cari_buku", placeholder="mis. beras")
+    jenis_f = f2.selectbox("Jenis", ["Semua"] + JENIS, key="jenis_buku")
+    kat_f = f3.multiselect("Kategori", SEMUA_KATEGORI, key="kat_buku")
+
+    mask = pd.Series(True, index=df.index)
+    if cari.strip():
+        mask &= df["Keterangan"].astype(str).str.contains(cari.strip(), case=False, regex=False, na=False)
+    if jenis_f != "Semua":
+        mask &= df["Jenis"] == jenis_f
+    if kat_f:
+        mask &= df["Kategori"].isin(kat_f)
+    tampil = df[mask].copy()
+    st.caption(f"Menampilkan {len(tampil)} dari {len(df)} transaksi. Centang kolom Hapus untuk memilih baris yang ingin dihapus.")
+    tampil.insert(0, "Hapus", False)
+    diedit = st.data_editor(
+        tampil,
+        hide_index=True,
+        width="stretch",
+        disabled=KOLOM,
+        column_config={
+            "Hapus": st.column_config.CheckboxColumn("Hapus"),
+            "Harga Satuan": st.column_config.NumberColumn("Harga Satuan (Rp)", format="localized"),
+            "Total": st.column_config.NumberColumn("Total (Rp)", format="localized"),
+        },
+        key=f"buku_{st.session_state.buku_ver}_{len(df)}_{cari}_{jenis_f}_{'|'.join(kat_f)}",
+    )
+    terpilih = [int(i) for i in diedit.index[diedit["Hapus"].fillna(False)]]
+
+    k1, k2, k3 = st.columns(3)
+    k1.download_button(
+        "⬇️ Unduh catatan (Excel)",
+        data=buat_excel(df),
+        file_name="catatan_keuangan.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="unduh_catatan",
+    )
+    if k2.button(f"🗑️ Hapus {len(terpilih)} baris terpilih", disabled=not terpilih):
+        st.session_state.hapus_menunggu = terpilih
+    if k3.button("🗑️ Kosongkan semua catatan"):
+        st.session_state.hapus_menunggu = list(range(len(df)))
+
+    menunggu = st.session_state.hapus_menunggu
+    if menunggu:
+        st.warning(
+            f"Hapus {len(menunggu)} transaksi? Ini tidak bisa dibatalkan. "
+            "Unduh Excel dulu jika kamu ingin menyimpan salinannya."
+        )
+        ya, batal = st.columns(2)
+        if ya.button("Ya, hapus", type="primary"):
+            galat = hapus_catatan(menunggu)
+            st.session_state.hapus_menunggu = None
+            if galat:
+                st.error(f"Gagal menghapus: {galat}")
+            else:
+                st.session_state.buku_ver += 1
+                st.session_state.pesan = f"{len(menunggu)} transaksi dihapus."
+                st.rerun()
+        if batal.button("Batal"):
+            st.session_state.hapus_menunggu = None
+            st.rerun()
+
+
 def halaman_catat():
     tgl = st.date_input("Tanggal transaksi", value=hari_ini(), format="DD/MM/YYYY")
     teks = st.text_area(
@@ -1542,6 +1920,8 @@ def halaman_catat():
     if st.button("Proses dengan AI", type="primary"):
         if not teks.strip():
             st.warning("Isi dulu kalimat transaksinya.")
+        elif not pakai_jatah(kode):
+            st.error(PESAN_BATAS_AI)
         else:
             try:
                 hasil = ekstrak_transaksi(client, teks, st.session_state.memori)
@@ -1564,32 +1944,7 @@ def halaman_catat():
     bagian_draf(tgl.strftime("%d/%m/%Y"))
 
     st.divider()
-    st.subheader("Buku catatan")
-    if df is None:
-        st.write("Belum ada catatan tersimpan.")
-    else:
-        st.dataframe(
-            df,
-            width="stretch",
-            column_config={
-                "Harga Satuan": st.column_config.NumberColumn("Harga Satuan (Rp)", format="localized"),
-                "Total": st.column_config.NumberColumn("Total (Rp)", format="localized"),
-            },
-        )
-        k1, k2 = st.columns(2)
-        k1.download_button(
-            "⬇️ Unduh catatan (Excel)",
-            data=buat_excel(df),
-            file_name="catatan_keuangan.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="unduh_catatan",
-        )
-        if sheets_aktif:
-            k2.caption("Untuk mengubah atau menghapus catatan lama, edit barisnya langsung di Google Sheet lalu klik Muat ulang di panel kiri.")
-        elif k2.button("🗑️ Kosongkan semua catatan"):
-            st.session_state.catatan = []
-            st.session_state.lokal_error = simpan_lokal(kode) or ""
-            st.rerun()
+    bagian_buku_catatan()
 
 
 def halaman_unggah():
@@ -1621,6 +1976,7 @@ def halaman_unggah():
             hasil = proses_dokumen(
                 client, berkas.name, berkas.getvalue(), tgl_str, st.session_state.memori,
                 progres=lambda i, n: bar.progress(i / n, text=f"Membaca bagian {i + 1} dari {n}..."),
+                izin=lambda: pakai_jatah(kode),
             )
         except Exception as e:
             bar.empty()
@@ -1631,6 +1987,8 @@ def halaman_unggah():
             baru = pd.DataFrame([{**b, "Sumber": None} for b in hasil["baris"]], columns=DRAF_KOLOM)
             ringkas = [f"{len(baru)} transaksi dibaca dari '{berkas.name}'."]
             peringatan = []
+            if hasil.get("batas"):
+                peringatan.append(PESAN_BATAS_AI + " Sebagian dokumen belum terbaca, unggah ulang nanti.")
             if hasil["mode"] == "terstruktur":
                 ringkas.append("File sesuai format aplikasi, dibaca langsung tanpa AI.")
             elif hasil["mode"] == "tabel":
@@ -1687,7 +2045,7 @@ def halaman_unggah():
         u1.button("📑 Lihat Laporan Keuangan", on_click=pindah, args=(MENU[3],))
         u2.download_button(
             "⬇️ Unduh laporan Excel lengkap",
-            data=buat_excel_lengkap(df, d_per, d_kum, periode),
+            data=buat_excel_lengkap(df, d_per, d_kum, periode, awal_aktif),
             file_name="laporan_keuangan_umkm.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key="unduh_laporan_unggah",
@@ -1703,26 +2061,28 @@ def halaman_laporan():
         return
 
     a = hitung_angka(d_per)
-    a_kum = hitung_angka(d_kum)
+    a_kum = hitung_angka(d_kum, awal_aktif)
     st.caption(
         f"Periode: {periode}. Laporan versi sederhana, disusun otomatis dari catatan. Penyederhanaan: "
-        "persediaan tidak dihitung, peralatan tanpa penyusutan, penjualan dan pembelian kredit dicatat "
+        "persediaan hanya memakai saldo awal (tidak dihitung ulang), peralatan tanpa penyusutan, penjualan dan pembelian kredit dicatat "
         "saat transaksi terjadi. Ini belum setara laporan SAK EMKM lengkap."
     )
     kartu_kpi(a, a_kum)
 
     lr = tabel_laba_rugi(d_per)
-    pk = tabel_posisi(d_kum)
+    pk = tabel_posisi(d_kum, awal_aktif)
     c1, c2 = st.columns(2)
     c1.download_button(
         "⬇️ Unduh laporan lengkap (Excel)",
-        data=buat_excel_lengkap(df, d_per, d_kum, periode),
+        data=buat_excel_lengkap(df, d_per, d_kum, periode, awal_aktif),
         file_name="laporan_keuangan_umkm.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         key="unduh_laporan",
     )
     minta_ringkasan = c2.button("📝 Buat ringkasan AI")
-    if minta_ringkasan:
+    if minta_ringkasan and not pakai_jatah(kode):
+        st.error(PESAN_BATAS_AI)
+    elif minta_ringkasan:
         try:
             st.success(ringkasan_ai(
                 client,
@@ -1743,7 +2103,7 @@ def halaman_laporan():
         with g2:
             st.markdown("**Komposisi pengeluaran**")
             peng = (
-                d_per[d_per["Jenis"] == "Pengeluaran"]
+                d_per[(d_per["Jenis"] == "Pengeluaran") & (d_per["Kategori"] != "Retur penjualan")]
                 .groupby("Kategori", as_index=False)["Total"].sum()
             )
             if peng.empty:
@@ -1765,7 +2125,7 @@ def halaman_laporan():
     with tab_lr:
         st.dataframe(lr, width="stretch", hide_index=True, column_config=cfg)
         komponen = pd.DataFrame({
-            "Komponen": ["Pendapatan", "Pembelian", "Beban operasional", "Laba bersih"],
+            "Komponen": ["Penjualan bersih", "Pembelian", "Beban operasional", "Laba bersih"],
             "Jumlah": [a["pendapatan"], a["pembelian"], a["operasional"], a["laba"]],
         })
         grafik = alt.Chart(komponen).mark_bar().encode(
@@ -1859,13 +2219,121 @@ def halaman_memori():
             st.error("File tidak bisa dibaca. Pastikan itu file memori yang diunduh dari aplikasi ini.")
 
 
-# ---------- Tampilan utama ----------
-if st.session_state.sheet_error:
-    st.error(
-        f"Gagal terhubung ke Google Sheets: {st.session_state.sheet_error}. "
-        "Cek pengaturan Secrets dan pembagian akses sheet, lalu klik Muat ulang."
+def halaman_pengaturan():
+    # --- Saldo awal ---
+    st.subheader("Saldo awal")
+    st.caption(
+        "Isi sekali saat mulai mencatat, supaya posisi keuangan memuat kondisi usaha sebelum transaksi pertama. "
+        "Jangan catat lagi transaksi yang terjadi sebelum tanggal ini. Modal pemilik awal dihitung otomatis "
+        "(aset dikurangi utang)."
+    )
+    s0 = st.session_state.saldo_awal or {}
+    try:
+        tgl_awal = datetime.strptime(s0["tanggal"], "%d/%m/%Y").date()
+    except (KeyError, ValueError):
+        tgl_awal = hari_ini().replace(day=1)
+    with st.form("form_saldo_awal"):
+        tgl = st.date_input("Tanggal saldo awal", value=tgl_awal, format="DD/MM/YYYY")
+        c1, c2 = st.columns(2)
+        isi = {
+            "kas": c1.number_input("Kas dan saldo bank (Rp)", min_value=0.0, value=float(s0.get("kas", 0)), step=1000.0, format="%.0f"),
+            "piutang": c2.number_input("Piutang pelanggan (Rp)", min_value=0.0, value=float(s0.get("piutang", 0)), step=1000.0, format="%.0f"),
+            "persediaan": c1.number_input("Persediaan barang dagang (Rp)", min_value=0.0, value=float(s0.get("persediaan", 0)), step=1000.0, format="%.0f"),
+            "peralatan": c2.number_input("Peralatan (Rp)", min_value=0.0, value=float(s0.get("peralatan", 0)), step=1000.0, format="%.0f"),
+            "utang": c1.number_input("Utang kepada pemasok/pihak lain (Rp)", min_value=0.0, value=float(s0.get("utang", 0)), step=1000.0, format="%.0f"),
+        }
+        simpan_saldo = st.form_submit_button("💾 Simpan saldo awal")
+    if simpan_saldo:
+        saldo = bersihkan_saldo_awal({"tanggal": tgl.strftime("%d/%m/%Y"), **isi})
+        galat = simpan_pengaturan("saldo_awal", saldo)
+        if galat:
+            st.error(f"Gagal menyimpan saldo awal: {galat}")
+        else:
+            st.session_state.pesan = "Saldo awal tersimpan."
+            st.rerun()
+    if st.session_state.saldo_awal:
+        sa = st.session_state.saldo_awal
+        st.caption(
+            f"Tersimpan per {sa['tanggal']}. Modal pemilik awal: "
+            f"{rupiah(sa['kas'] + sa['piutang'] + sa['persediaan'] + sa['peralatan'] - sa['utang'])}."
+        )
+        if st.button("Hapus saldo awal"):
+            galat = simpan_pengaturan("saldo_awal", None)
+            if galat:
+                st.error(f"Gagal menghapus: {galat}")
+            else:
+                st.session_state.pesan = "Saldo awal dihapus."
+                st.rerun()
+
+    # --- Cadangan ---
+    st.divider()
+    st.subheader("Cadangan data")
+    st.caption("Berisi seluruh catatan, memori AI, dan saldo awal. PIN tidak ikut dicadangkan.")
+    cadangan = {
+        "versi": 1, "kode": kode, "dibuat": hari_ini().strftime("%d/%m/%Y"),
+        "catatan": st.session_state.catatan, "memori": st.session_state.memori,
+        "saldo_awal": st.session_state.saldo_awal,
+    }
+    st.download_button(
+        "⬇️ Unduh cadangan lengkap (JSON)",
+        data=json.dumps(cadangan, ensure_ascii=False, indent=2),
+        file_name=f"cadangan_{kode}.json",
+        mime="application/json",
+        key="unduh_cadangan",
+    )
+    berkas = st.file_uploader("Pulihkan dari file cadangan (JSON)", type=["json"], key="unggah_cadangan")
+    if berkas is not None and st.button("Pulihkan dari cadangan"):
+        try:
+            baru, lewat, galat = pulihkan_cadangan(json.load(berkas))
+        except Exception:
+            st.error("File cadangan tidak bisa dibaca. Pastikan itu file yang diunduh dari aplikasi ini.")
+        else:
+            if galat:
+                st.error(f"Sebagian gagal tersimpan: {galat}")
+            else:
+                st.session_state.pesan = f"Cadangan dipulihkan: {baru} transaksi ditambahkan, {lewat} dilewati karena sudah ada."
+                st.rerun()
+
+    # --- Keamanan ---
+    st.divider()
+    st.subheader("Keamanan (PIN)")
+    ada_pin = bool(st.session_state.pin_data)
+    if ada_pin:
+        st.success("Data usaha ini dilindungi PIN. PIN diminta setiap kali halaman dibuka.")
+    else:
+        st.info("Belum ada PIN. Siapa pun yang tahu kode usahamu bisa melihat datanya.")
+    with st.form("form_pin_baru", clear_on_submit=True):
+        p1 = st.text_input("PIN baru (minimal 4 karakter)", type="password", max_chars=30)
+        p2 = st.text_input("Ulangi PIN baru", type="password", max_chars=30)
+        pasang = st.form_submit_button("🔒 Ganti PIN" if ada_pin else "🔒 Pasang PIN")
+    if pasang:
+        if len(p1) < 4:
+            st.error("PIN minimal 4 karakter.")
+        elif p1 != p2:
+            st.error("Kedua PIN tidak sama.")
+        else:
+            galat = simpan_pengaturan("pin", hash_pin(p1))
+            if galat:
+                st.error(f"Gagal menyimpan PIN: {galat}")
+            else:
+                st.session_state.kode_terbuka = kode
+                st.session_state.pesan = "PIN tersimpan."
+                st.rerun()
+    if ada_pin and st.button("🔓 Hapus PIN"):
+        galat = simpan_pengaturan("pin", None)
+        if galat:
+            st.error(f"Gagal menghapus PIN: {galat}")
+        else:
+            st.session_state.pesan = "PIN dihapus."
+            st.rerun()
+    st.caption(
+        "PIN hanya mengunci tampilan aplikasi ini, bukan mengenkripsi data. Jika Google Sheet dibagikan ke orang lain, "
+        "isinya tetap bisa dibaca di sana. Jika lupa PIN, pengelola aplikasi harus menghapus baris PIN di file server "
+        "atau sheet Pengaturan."
     )
 
+
+# ---------- Tampilan utama ----------
 if st.session_state.lokal_error:
     st.warning(
         f"Data tidak bisa ditulis ke file server: {st.session_state.lokal_error}. "
@@ -1884,6 +2352,7 @@ if st.session_state.pesan:
     MENU[2]: halaman_unggah,
     MENU[3]: halaman_laporan,
     MENU[4]: halaman_memori,
+    MENU[5]: halaman_pengaturan,
 }[menu]()
 
 st.caption(
