@@ -3,3 +3,6 @@ pandas
 openpyxl
 groq
 altair
+gspread
+python-docx
+pypdf
