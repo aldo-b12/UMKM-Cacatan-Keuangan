@@ -44,7 +44,8 @@ MAKS_MEMORI = 30
 EKSTENSI = ["pdf", "docx", "xlsx", "csv", "txt"]
 BATAS_UKURAN = 10 * 1024 * 1024
 BATAS_KARAKTER = 60000
-UKURAN_POTONGAN = 5000
+UKURAN_POTONGAN = 3000
+MAKS_BARIS_POTONGAN = 25
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data_umkm")
 
@@ -311,7 +312,10 @@ def ekstrak_transaksi(client, teks, memori):
             ],
             temperature=0,
             response_format={"type": "json_object"},
+            max_completion_tokens=8000,
         )
+        if respon.choices[0].finish_reason == "length":
+            raise ValueError("Jawaban AI terpotong karena terlalu panjang.")
         return json.loads(respon.choices[0].message.content)
 
     return dengan_ulang(panggil)
@@ -329,7 +333,10 @@ def ekstrak_dokumen(client, potongan, memori):
             ],
             temperature=0,
             response_format={"type": "json_object"},
+            max_completion_tokens=8000,
         )
+        if respon.choices[0].finish_reason == "length":
+            raise ValueError("Jawaban AI terpotong karena terlalu panjang.")
         return json.loads(respon.choices[0].message.content)
 
     return dengan_ulang(panggil)
@@ -560,20 +567,163 @@ def impor_terstruktur(t, tanggal_default):
     return baris
 
 
-def potong_teks(teks, ukuran):
-    """Pecah teks panjang per baris menjadi potongan yang aman untuk dikirim ke AI."""
-    potongan, sekarang = [], ""
+def tabel_dari_docx(data):
+    """Ambil semua tabel Word sebagai daftar baris berisi teks sel."""
+    from docx import Document
+    from docx.table import Table
+
+    dok = Document(BytesIO(data))
+    hasil = []
+    for anak in dok.element.body.iterchildren():
+        if anak.tag.endswith("}tbl"):
+            tabel = []
+            for baris in Table(anak, dok).rows:
+                sel, terlihat = [], set()
+                for c in baris.cells:
+                    if id(c._tc) in terlihat:
+                        continue
+                    terlihat.add(id(c._tc))
+                    sel.append(c.text.strip().replace("\n", " "))
+                tabel.append(sel)
+            hasil.append(tabel)
+    return hasil
+
+
+def tabel_dari_sheets(sheets):
+    return [
+        [[sel_ke_teks(v) for v in baris.tolist()] for _, baris in t.iterrows()]
+        for t in sheets.values()
+    ]
+
+
+# (awalan teks jenis dalam dokumen) -> (jenis, kategori) di aplikasi. Urutan penting.
+ATURAN_JENIS = [
+    ("retur penjualan", "Pengeluaran", "Beban operasional"),
+    ("penerimaan piutang", "Pemasukan", "Pelunasan piutang"),
+    ("pelunasan piutang", "Pemasukan", "Pelunasan piutang"),
+    ("penjualan", "Pemasukan", "Penjualan"),
+    ("setoran modal", "Pemasukan", "Setoran modal"),
+    ("tambahan modal", "Pemasukan", "Setoran modal"),
+    ("pinjaman", "Pemasukan", "Pinjaman diterima"),
+    ("pembelian peralatan", "Pengeluaran", "Pembelian peralatan"),
+    ("pembelian", "Pengeluaran", "Pembelian bahan/barang dagang"),
+    ("pembayaran utang", "Pengeluaran", "Pembayaran utang"),
+    ("pelunasan utang", "Pengeluaran", "Pembayaran utang"),
+    ("pengambilan pribadi", "Pengeluaran", "Prive"),
+    ("prive", "Pengeluaran", "Prive"),
+    ("beban", "Pengeluaran", "Beban operasional"),
+]
+
+
+def klasifikasi_jenis(teks):
+    t = str(teks).strip().lower()
+    for awalan, jenis, kategori in ATURAN_JENIS:
+        if t.startswith(awalan):
+            return jenis, kategori
+    return None
+
+
+def metode_dari_teks(teks):
+    t = str(teks).strip().lower()
+    if t in ("tunai", "cash"):
+        return "Tunai"
+    if t in ("transfer", "bank", "qris"):
+        return "Transfer"
+    if t in ("kredit", "utang", "tempo", "bon"):
+        return "Utang"
+    return "Belum disebut"
+
+
+def kolom_dari_header(sel):
+    """Kenali baris judul tabel transaksi. Kembalikan posisi kolom atau None."""
+    h = [str(c).strip().lower() for c in sel]
+
+    def cari(*kunci):
+        for i, c in enumerate(h):
+            if any(k in c for k in kunci):
+                return i
+        return None
+
+    idx = {
+        "tgl": cari("tanggal"),
+        "jenis": cari("jenis"),
+        "uraian": cari("uraian", "deskripsi", "rincian"),
+        "metode": cari("metode"),
+        "nominal": cari("nominal", "jumlah", "total"),
+    }
+    if idx["uraian"] is None:
+        idx["uraian"] = cari("keterangan")
+    if any(idx[k] is None for k in ("tgl", "jenis", "uraian", "nominal")):
+        return None
+    return idx
+
+
+def baca_tabel_transaksi(daftar_tabel, tanggal_default):
+    """Baca tabel transaksi langsung dengan aturan Python, supaya SEMUA baris terbaca.
+    Baris yang tidak dikenali dikembalikan sebagai teks untuk dibaca AI."""
+    baris, sisa, dilewati, ditemukan = [], [], [], False
+    for tabel in daftar_tabel:
+        idx = None
+        for sel in tabel:
+            if idx is None:
+                idx = kolom_dari_header(sel)
+                ditemukan = ditemukan or idx is not None
+                continue
+            if not any(str(c).strip() for c in sel):
+                continue
+
+            def ambil(i):
+                return str(sel[i]).strip() if i is not None and i < len(sel) else ""
+
+            tgl = parse_tanggal(ambil(idx["tgl"]))
+            jenis_teks, uraian = ambil(idx["jenis"]), ambil(idx["uraian"])
+            metode_teks, nominal = ambil(idx["metode"]), ke_angka(ambil(idx["nominal"]))
+            teks_baris = " | ".join(str(c) for c in sel)
+            if tgl is None:
+                sisa.append(teks_baris)
+                continue
+            if "nonkas" in metode_teks.lower().replace("-", "").replace(" ", "") or \
+                    jenis_teks.lower().startswith("penyesuaian"):
+                dilewati.append(f"{tgl} {jenis_teks} ({rupiah(nominal)})")
+                continue
+            kls = klasifikasi_jenis(jenis_teks)
+            if kls is None or nominal <= 0:
+                sisa.append(teks_baris)
+                continue
+            if jenis_teks.lower().startswith("retur"):
+                uraian = f"Retur penjualan: {uraian}"
+            item = {
+                "jenis": kls[0], "kategori": kls[1], "keterangan": uraian,
+                "jumlah": 1, "satuan": "", "nominal": nominal, "nominal_adalah": "total",
+                "metode": metode_dari_teks(metode_teks),
+            }
+            baris.append(normalisasi(item, tgl))
+    return {"baris": baris, "sisa": sisa, "dilewati": dilewati, "ditemukan": ditemukan}
+
+
+def hitung_baris_bertanggal(teks):
+    """Perkiraan jumlah baris transaksi: baris yang diawali tanggal."""
+    return sum(
+        1 for b in teks.splitlines()
+        if re.match(r"\s*\|?\s*\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b", b)
+    )
+
+
+def potong_teks(teks, ukuran, maks_baris=MAKS_BARIS_POTONGAN):
+    """Pecah teks panjang per baris menjadi potongan kecil, supaya AI tidak melewatkan baris."""
+    potongan, sekarang, n = [], "", 0
     for baris in teks.splitlines():
         while len(baris) > ukuran:
             if sekarang:
                 potongan.append(sekarang)
-                sekarang = ""
+                sekarang, n = "", 0
             potongan.append(baris[:ukuran])
             baris = baris[ukuran:]
-        if len(sekarang) + len(baris) + 1 > ukuran and sekarang:
+        if sekarang and (len(sekarang) + len(baris) + 1 > ukuran or n >= maks_baris):
             potongan.append(sekarang)
-            sekarang = ""
+            sekarang, n = "", 0
         sekarang += baris + "\n"
+        n += 1
     if sekarang.strip():
         potongan.append(sekarang)
     return potongan
@@ -587,21 +737,33 @@ def proses_dokumen(client, nama, data, tanggal_default, memori, progres=None):
     if ext not in EKSTENSI:
         raise ValueError("Jenis file tidak didukung. Gunakan PDF, Word (.docx), Excel (.xlsx), CSV, atau TXT.")
 
+    langsung, dilewati, mode = [], [], "ai"
+    tb = None
     if ext in ("xlsx", "csv"):
         t = cari_tabel_terstruktur(baca_tabel(nama, data))
         if t is not None:
             baris = impor_terstruktur(t, tanggal_default)
             return {"baris": baris, "pertanyaan": [], "mode": "terstruktur", "pratinjau": "",
-                    "terpotong": False, "gagal": 0}
-        teks = teks_dari_tabel(nama, data)
+                    "terpotong": False, "gagal": 0, "dilewati": [], "perkiraan": 0}
+        tb = baca_tabel_transaksi(
+            tabel_dari_sheets(baca_tabel(nama, data, header=None)), tanggal_default
+        )
+        teks = "\n".join(tb["sisa"]) if tb["ditemukan"] else teks_dari_tabel(nama, data)
     elif ext == "pdf":
         teks = teks_dari_pdf(data)
     elif ext == "docx":
-        teks = teks_dari_docx(data)
+        tb = baca_tabel_transaksi(tabel_dari_docx(data), tanggal_default)
+        teks = "\n".join(tb["sisa"]) if tb["ditemukan"] else teks_dari_docx(data)
     else:
         teks = data.decode("utf-8", errors="replace")
 
-    if not teks.strip():
+    if tb is not None and tb["ditemukan"]:
+        # Tabel transaksi dibaca langsung oleh Python; AI hanya untuk baris yang tidak dikenali
+        mode, langsung, dilewati = "tabel", tb["baris"], tb["dilewati"]
+        if not teks.strip():
+            return {"baris": langsung, "pertanyaan": [], "mode": mode, "pratinjau": "",
+                    "terpotong": False, "gagal": 0, "dilewati": dilewati, "perkiraan": 0}
+    elif not teks.strip():
         raise ValueError(
             "Tidak ada teks yang bisa dibaca. Jika ini PDF hasil scan atau foto, aplikasi belum "
             "bisa membacanya. Gunakan file yang teksnya bisa diblok dan disalin."
@@ -610,7 +772,7 @@ def proses_dokumen(client, nama, data, tanggal_default, memori, progres=None):
     teks = teks[:BATAS_KARAKTER]
     potongan = potong_teks(teks, UKURAN_POTONGAN)
 
-    baris, pertanyaan, gagal = [], [], 0
+    baris, pertanyaan, gagal = list(langsung), [], 0
     for i, p in enumerate(potongan):
         if progres:
             progres(i, len(potongan))
@@ -625,10 +787,11 @@ def proses_dokumen(client, nama, data, tanggal_default, memori, progres=None):
         q = str(hasil.get("pertanyaan") or "").strip()
         if q and q not in pertanyaan:
             pertanyaan.append(q)
-    if gagal == len(potongan):
+    if gagal == len(potongan) and not langsung:
         raise ValueError("AI gagal membaca dokumen ini. Coba lagi beberapa saat atau kecilkan ukuran file.")
-    return {"baris": baris, "pertanyaan": pertanyaan[:5], "mode": "ai", "pratinjau": teks[:3000],
-            "terpotong": terpotong, "gagal": gagal}
+    return {"baris": baris, "pertanyaan": pertanyaan[:5], "mode": mode, "pratinjau": teks[:3000],
+            "terpotong": terpotong, "gagal": gagal, "dilewati": dilewati,
+            "perkiraan": hitung_baris_bertanggal(teks) if mode == "ai" else 0}
 
 
 # ---------- Google Sheets ----------
@@ -761,6 +924,77 @@ def simpan_lokal(kode):
         return None
     except OSError as e:
         return str(e)
+
+
+def jalur_draf(kode):
+    return os.path.join(DATA_DIR, f"{kode}.draf.json")
+
+
+def simpan_draf(kode, draft=None):
+    """Simpan draf yang belum disimpan dan teks yang sedang diketik, supaya aman saat halaman di-refresh."""
+    d = st.session_state.draft if draft is None else draft
+    teks = st.session_state.get("teks_tersimpan", "") or ""
+    if d is None and not teks.strip():
+        isi = None
+    else:
+        isi = json.dumps({
+            "draft": None if d is None else json.loads(d.to_json(orient="records", force_ascii=False)),
+            "pertanyaan": st.session_state.pertanyaan,
+            "sumber_teks": {str(k): v for k, v in st.session_state.sumber_teks.items()},
+            "sumber_berikut": st.session_state.sumber_berikut,
+            "teks_catat": teks,
+        }, ensure_ascii=False)
+    if isi == st.session_state.get("draf_json"):
+        return
+    jalur = jalur_draf(kode)
+    try:
+        if isi is None:
+            if os.path.exists(jalur):
+                os.remove(jalur)
+        else:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(jalur + ".tmp", "w", encoding="utf-8") as f:
+                f.write(isi)
+            os.replace(jalur + ".tmp", jalur)
+        st.session_state.draf_json = isi
+    except OSError:
+        pass
+
+
+def muat_draf(kode):
+    """Baca draf tersimpan. Kembalikan dict atau None."""
+    try:
+        with open(jalur_draf(kode), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    draft = None
+    baris = data.get("draft")
+    if isinstance(baris, list) and baris:
+        draft = pd.DataFrame([b for b in baris if isinstance(b, dict)]).reindex(columns=DRAF_KOLOM)
+        for c in KOLOM_ANGKA + ["Sumber"]:
+            draft[c] = pd.to_numeric(draft[c], errors="coerce")
+        for c in ("Tanggal", "Jenis", "Kategori", "Keterangan", "Satuan", "Metode"):
+            draft[c] = draft[c].astype(object).where(draft[c].notna(), "")
+    sumber_teks = {}
+    for k, v in (data.get("sumber_teks") or {}).items():
+        try:
+            sumber_teks[int(k)] = str(v)
+        except ValueError:
+            continue
+    try:
+        berikut = int(data.get("sumber_berikut", 1))
+    except (TypeError, ValueError):
+        berikut = 1
+    return {
+        "draft": draft,
+        "pertanyaan": [str(p) for p in (data.get("pertanyaan") or []) if isinstance(p, str)],
+        "sumber_teks": sumber_teks,
+        "sumber_berikut": max(berikut, max(sumber_teks, default=0) + 1),
+        "teks_catat": str(data.get("teks_catat") or ""),
+    }
 
 
 # ---------- Perhitungan laporan ----------
@@ -1021,7 +1255,7 @@ client = Groq(api_key=api_key)
 for kunci, awal in {
     "catatan": [], "draft": None, "pertanyaan": [], "sumber_teks": {}, "sumber_berikut": 1,
     "draft_ver": 0, "memori": [], "pesan": "", "ws": None, "kode_dimuat": None, "sheet_error": "",
-    "menu": MENU[0], "hasil_unggah": None, "lokal_error": "",
+    "menu": MENU[0], "hasil_unggah": None, "lokal_error": "", "teks_tersimpan": "", "draf_json": None,
 }.items():
     if kunci not in st.session_state:
         st.session_state[kunci] = awal
@@ -1065,6 +1299,18 @@ if st.session_state.kode_dimuat != kode:
     st.session_state.kode_dimuat = kode
     st.session_state.draft = None
     st.session_state.pertanyaan = []
+    st.session_state.sumber_teks = {}
+    st.session_state.teks_tersimpan = ""
+    st.session_state.draf_json = None
+    pulih = muat_draf(kode)
+    if pulih:
+        st.session_state.draft = pulih["draft"]
+        st.session_state.pertanyaan = pulih["pertanyaan"]
+        st.session_state.sumber_teks = pulih["sumber_teks"]
+        st.session_state.sumber_berikut = pulih["sumber_berikut"]
+        st.session_state.teks_tersimpan = pulih["teks_catat"]
+        if pulih["draft"] is not None:
+            st.session_state.pesan = "Draf transaksi yang belum disimpan dipulihkan. Periksa lalu klik Simpan."
     st.session_state.draft_ver += 1
 
 df = pd.DataFrame(st.session_state.catatan, columns=KOLOM) if st.session_state.catatan else None
@@ -1092,6 +1338,12 @@ else:
 
 
 # ---------- Komponen bersama ----------
+def catat_teks_berubah():
+    """Simpan teks yang sedang diketik ke file saat kotak teks kehilangan fokus."""
+    st.session_state.teks_tersimpan = st.session_state.get("teks_catat", "")
+    simpan_draf(kode)
+
+
 def pindah(tujuan):
     st.session_state.menu = tujuan
 
@@ -1106,6 +1358,7 @@ def tambah_ke_draf(baru):
         baru = pd.concat([lama, baru], ignore_index=True)
     st.session_state.draft = baru
     st.session_state.draft_ver += 1
+    simpan_draf(kode)
 
 
 def simpan_final(final, entri):
@@ -1174,6 +1427,7 @@ def bagian_draf(tgl_str):
         },
         key=f"editor_draft_{st.session_state.draft_ver}",
     )
+    simpan_draf(kode, diedit)  # editan terbaru ikut tersimpan, aman saat refresh
     dup = tandai_duplikat(diedit.reset_index(drop=True), st.session_state.catatan)
     if dup.any():
         nomor = ", ".join(str(i + 1) for i in range(len(dup)) if dup.iloc[i])
@@ -1207,11 +1461,13 @@ def bagian_draf(tgl_str):
                 st.session_state.pertanyaan = []
                 st.session_state.draft_ver += 1
                 st.session_state.pesan = f"{len(final)} transaksi tersimpan."
+                simpan_draf(kode)
                 st.rerun()
     if kanan.button("❌ Kosongkan draf"):
         st.session_state.draft = None
         st.session_state.pertanyaan = []
         st.session_state.draft_ver += 1
+        simpan_draf(kode)
         st.rerun()
 
 
@@ -1274,6 +1530,9 @@ def halaman_catat():
     tgl = st.date_input("Tanggal transaksi", value=hari_ini(), format="DD/MM/YYYY")
     teks = st.text_area(
         "Tulis transaksi",
+        value=st.session_state.teks_tersimpan,
+        key="teks_catat",
+        on_change=catat_teks_berubah,
         height=100,
         max_chars=1000,
         placeholder="Contoh: jual 5 nasi goreng 15 ribu tunai, beli beras 2 karung 300 ribu",
@@ -1371,8 +1630,21 @@ def halaman_unggah():
             bar.empty()
             baru = pd.DataFrame([{**b, "Sumber": None} for b in hasil["baris"]], columns=DRAF_KOLOM)
             ringkas = [f"{len(baru)} transaksi dibaca dari '{berkas.name}'."]
+            peringatan = []
             if hasil["mode"] == "terstruktur":
                 ringkas.append("File sesuai format aplikasi, dibaca langsung tanpa AI.")
+            elif hasil["mode"] == "tabel":
+                ringkas.append("Tabel transaksi dibaca langsung tanpa AI, jadi semua barisnya terbaca.")
+            if hasil["dilewati"]:
+                d = hasil["dilewati"]
+                ringkas.append(
+                    f"{len(d)} baris bukan transaksi kas dilewati ({'; '.join(d[:3])}{'...' if len(d) > 3 else ''})."
+                )
+            if hasil["perkiraan"] and len(baru) < hasil["perkiraan"]:
+                peringatan.append(
+                    f"Terdeteksi sekitar {hasil['perkiraan']} baris bertanggal, tetapi hanya {len(baru)} "
+                    "transaksi yang terbaca. Periksa dokumen dan tambahkan yang kurang di tabel draf."
+                )
             if hasil["terpotong"]:
                 ringkas.append(f"Dokumen sangat panjang, hanya {BATAS_KARAKTER:,} karakter pertama yang dibaca.".replace(",", "."))
             if hasil["gagal"]:
@@ -1394,10 +1666,14 @@ def halaman_unggah():
             for q in hasil["pertanyaan"]:
                 if q not in st.session_state.pertanyaan:
                     st.session_state.pertanyaan.append(q)
-            st.session_state.hasil_unggah = {"ringkas": " ".join(ringkas), "pratinjau": hasil["pratinjau"]}
+            st.session_state.hasil_unggah = {
+                "ringkas": " ".join(ringkas), "pratinjau": hasil["pratinjau"], "peringatan": peringatan,
+            }
 
     if st.session_state.hasil_unggah:
         st.success(st.session_state.hasil_unggah["ringkas"])
+        for w in st.session_state.hasil_unggah.get("peringatan", []):
+            st.warning(w)
         if st.session_state.hasil_unggah["pratinjau"]:
             with st.expander("Lihat teks yang dibaca dari dokumen"):
                 st.text(st.session_state.hasil_unggah["pratinjau"])
